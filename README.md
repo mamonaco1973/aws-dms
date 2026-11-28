@@ -91,7 +91,7 @@ lab's last run:
 | `SET` | `varchar(n)`, values comma-separated | `film.special_features` |
 | `TEXT` | `varchar(65535)` | `film.description` |
 | `BLOB` | `bytea` | `staff.picture` |
-| `GEOMETRY` | `bytea` (MySQL's internal format, not PostGIS) | `address.location` |
+| `GEOMETRY` | `bytea` (MySQL's internal format, not PostGIS; see [the demo](#demo-fixing-a-type-dms-cant-convert)) | `address.location` |
 
 What DMS doesn't bring over:
 
@@ -228,6 +228,68 @@ The real output prints both passwords in place of the `<from ...>` text.
 
    When it stops, the change is on PostgreSQL. `./apply.sh` does the same and
    prints the validation table again.
+
+## Demo: fixing a type DMS can't convert
+
+Every table reports **Validated**, but one column arrives unusable.
+`address.location` is a MySQL `GEOMETRY`. PostgreSQL has no spatial type
+without the PostGIS extension, so DMS copies the raw bytes into a `bytea`
+column. Validation compares those bytes, so it passes, but nothing on
+PostgreSQL can read them. A green task doesn't mean a finished migration:
+someone has to fix this by hand.
+
+1. **See the source.** In phpMyAdmin, run this against `sakila`. MySQL
+   knows the column is a point:
+
+   ```sql
+   SELECT address_id, address, ST_AsText(location) AS location
+   FROM address ORDER BY address_id LIMIT 5;
+   ```
+
+   ```text
+   1  47 MySakila Drive  POINT(-112.8185647 49.6999986)
+   ```
+
+2. **See the target.** In pgweb, open `sakila.address`. `location` shows as
+   unreadable bytes, and the **Structure** tab shows the type is `bytea`.
+   The value is MySQL's internal format: a 4-byte SRID, then standard
+   WKB (well-known binary).
+
+   ```text
+   \x000000000101000000 3e0a325d63345cc0 761fdb8d99d94840
+     └─ SRID 0 ┘└ Point ┘└──── X ────────┘└──── Y ────────┘
+   ```
+
+3. **Fix it.** In pgweb's **Query** tab, add PostGIS (the RDS master user
+   can create it) and convert the column in place. `substring(... FROM 5)`
+   drops MySQL's SRID prefix, leaving WKB that PostGIS can read:
+
+   ```sql
+   CREATE EXTENSION IF NOT EXISTS postgis;
+
+   ALTER TABLE sakila.address
+     ALTER COLUMN location TYPE geometry(Point, 0)
+     USING ST_SetSRID(ST_GeomFromWKB(substring(location FROM 5)), 0);
+   ```
+
+   The `ALTER` runs as one transaction: if any row fails to convert,
+   nothing changes.
+
+4. **Check it.** Select the column without a function and PostgreSQL prints
+   hex WKB, `01010000003E0A325D63345CC0761FDB8D99D94840`, which is the same
+   point without the SRID prefix. Wrap it in `ST_AsText` to compare with
+   step 1:
+
+   ```sql
+   SELECT address_id, address, ST_AsText(location) AS location
+   FROM sakila.address ORDER BY address_id LIMIT 5;
+   ```
+
+The fix doesn't survive a reload. `DROP_AND_CREATE` rebuilds the table on
+every run, so `./apply.sh` or a `reload-target` puts the column back to
+`bytea`. In a real migration you'd create the target table with a
+`geometry` column first and keep it with `TargetTablePrepMode =
+DO_NOTHING`. See [What DMS changes on the way](#what-dms-changes-on-the-way).
 
 ## Troubleshooting
 
