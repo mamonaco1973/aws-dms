@@ -2,19 +2,20 @@
 # RESOURCE: aws_instance.phpmyadmin-rds-instance
 # ================================================================================
 # Purpose:
-#   Launches an Ubuntu 24.04 EC2 instance that hosts phpMyAdmin for
-#   administering an Aurora / RDS MySQL database.
+#   Launches an Ubuntu 26.04 EC2 instance that hosts phpMyAdmin for the
+#   MySQL RDS instance (the DMS source) and loads Sakila into it at boot.
 #
 # Architecture:
-#   - Access is intended via AWS SSM Session Manager or a private proxy
-#   - IAM instance profile grants Systems Manager permissions
+#   - phpMyAdmin is served over HTTP on TCP/80 from a public subnet
+#   - IAM instance profile grants Systems Manager permissions; apply.sh
+#     uses SSM Run Command to wait for the Sakila load to finish
 # ================================================================================
 
 resource "aws_instance" "phpmyadmin-rds-instance" {
   # ------------------------------------------------------------------------------
   # AMI AND INSTANCE TYPE
   # ------------------------------------------------------------------------------
-  # Uses the latest Ubuntu 24.04 AMI resolved through a data source.
+  # Uses the latest Ubuntu 26.04 AMI resolved through a data source.
   # The t3.medium instance type provides sufficient resources for
   # phpMyAdmin and lightweight administrative workloads.
   # ------------------------------------------------------------------------------
@@ -24,7 +25,7 @@ resource "aws_instance" "phpmyadmin-rds-instance" {
   # ------------------------------------------------------------------------------
   # NETWORKING
   # ------------------------------------------------------------------------------
-  # Places the instance in a private subnet without a public IP.
+  # Places the instance in a public subnet with a public IP.
   # Inbound access is controlled by the associated security group.
   # ------------------------------------------------------------------------------
   subnet_id                   = aws_subnet.rds-subnet-1.id
@@ -40,21 +41,17 @@ resource "aws_instance" "phpmyadmin-rds-instance" {
   iam_instance_profile = aws_iam_instance_profile.ec2_ssm_profile.name
 
   # ------------------------------------------------------------------------------
-  # USER DATA (OPTIONAL)
+  # USER DATA
   # ------------------------------------------------------------------------------
-  # Renders a cloud-init script from a template to configure the
-  # phpMyAdmin host at boot time. This is currently disabled.
-  #
-  # Example usage:
-  #   - Inject database endpoint
-  #   - Configure PHP, Apache/Nginx, and phpMyAdmin
+  # Renders the cloud-init script that installs phpMyAdmin, points it at the
+  # MySQL endpoint, and loads the Sakila schema and data. It writes
+  # /root/sakila.status ("done" or "failed") when the load ends.
   # ------------------------------------------------------------------------------
   user_data = templatefile("${path.module}/scripts/install-phpmyadmin.sh", {
     DB_ENDPOINT = split(":", aws_db_instance.mysql_rds.endpoint)[0]
     DB_USER     = "admin"
     DB_PASSWORD = random_password.mysql_password.result
     DB_PORT     = 3306
-
   })
 
   # ------------------------------------------------------------------------------
@@ -65,7 +62,4 @@ resource "aws_instance" "phpmyadmin-rds-instance" {
   tags = {
     Name = "phpmyadmin-rds"
   }
-
-
 }
-

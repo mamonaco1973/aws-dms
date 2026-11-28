@@ -1,125 +1,150 @@
-# #!/bin/bash
-# # ==============================================================================
-# # FILE: validate.sh
-# # ==============================================================================
-# # PURPOSE:
-# #   Resolves and prints the public pgweb endpoint for an EC2 instance
-# #   providing a lightweight web UI for PostgreSQL database access.
-# #
-# # WHAT THIS SCRIPT DOES:
-# #   1) Looks up a running EC2 instance by its Name tag.
-# #   2) Extracts the instance's PublicDnsName.
-# #   3) Fails fast if the instance has no public DNS (or is not found).
-# #   4) Prints the resulting pgweb URL for quick validation.
-# #
-# # PREREQUISITES:
-# #   - AWS CLI installed and configured with permissions for ec2:DescribeInstances
-# #   - The target EC2 instance exists, is running, and has a public DNS name
-# #     (i.e., it is in a public subnet with a public IPv4 / EIP).
-# #
-# # NOTES:
-# #   - This script assumes pgweb is served from the web root ("/").
-# #   - If multiple instances share the same Name tag, the first match is used.
-# # ==============================================================================
+#!/bin/bash
+# ==============================================================================
+# FILE: validate.sh
+# ==============================================================================
+# Waits for phpMyAdmin and pgweb to answer, then prints:
+#   - both URLs and the sign-in fields for each (passwords read back from
+#     Secrets Manager, which stays the source of truth)
+#   - the DMS task status and, per table, the rows loaded and the result
+#     of DMS data validation
+#
+# Exits non-zero if any Sakila table is missing or failed validation.
+# ==============================================================================
 
-# set -euo pipefail
+set -euo pipefail
 
-# # ------------------------------------------------------------------------------
-# # CONFIG
-# # ------------------------------------------------------------------------------
-# # AWS region where the pgweb EC2 instance is running.
-# AWS_REGION="us-east-2"
+# AWS_REGION outranks AWS_DEFAULT_REGION in the AWS CLI, so set both; an
+# inherited AWS_REGION would otherwise send the CLI calls to another region.
+export AWS_REGION="us-east-2"
+export AWS_DEFAULT_REGION="us-east-2"
 
-# # ------------------------------------------------------------------------------
-# # RESOLVE PGWEB ENDPOINT
-# # ------------------------------------------------------------------------------
-# # Expected EC2 Name tag value for the pgweb host.
-# PGWEB_INSTANCE_NAME="pgweb-deployment"
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
+TASK_ID="sakila-full-load"
+EXPECTED_TABLES=16
+MAX_ATTEMPTS=30
+SLEEP_SECONDS=20
 
-# # ------------------------------------------------------------------------------
-# # FUNCTION: get_public_dns
-# # ------------------------------------------------------------------------------
-# # Returns the public DNS name for the first running EC2 instance whose Name tag
-# # matches the provided value.
-# #
-# # Args:
-# #   $1: instance_name  (value of the Name tag)
-# #
-# # Output:
-# #   Writes the PublicDnsName to stdout (or "None" if not present).
-# get_public_dns() {
-#   local instance_name="$1"
+# ==============================================================================
+# HELPERS
+# ==============================================================================
 
-#   aws ec2 describe-instances \
-#     --region "${AWS_REGION}" \
-#     --filters \
-#       "Name=tag:Name,Values=${instance_name}" \
-#       "Name=instance-state-name,Values=running" \
-#     --query 'Reservations[0].Instances[0].PublicDnsName' \
-#     --output text
-# }
+# public_dns NAME: public DNS name of the running instance tagged NAME.
+public_dns() {
+  aws ec2 describe-instances \
+    --filters "Name=tag:Name,Values=$1" "Name=instance-state-name,Values=running" \
+    --query "Reservations[0].Instances[0].PublicDnsName" --output text
+}
 
-# # Resolve public DNS name for the pgweb host.
-# PGWEB_PUBLIC_DNS=$(get_public_dns "${PGWEB_INSTANCE_NAME}")
+# wait_for_url NAME URL: retry until the URL answers over HTTP.
+wait_for_url() {
+  local attempt=1
+  until curl -sSf -o /dev/null "$2" 2>/dev/null; do
+    if [ "${attempt}" -ge "${MAX_ATTEMPTS}" ]; then
+      echo "ERROR: $1 did not answer at $2."
+      exit 1
+    fi
+    echo "NOTE: $1 not reachable yet. Retry ${attempt}/${MAX_ATTEMPTS}."
+    sleep "${SLEEP_SECONDS}"
+    attempt=$((attempt + 1))
+  done
+}
 
-# # ------------------------------------------------------------------------------
-# # VALIDATION
-# # ------------------------------------------------------------------------------
-# # Fail fast if the instance is missing a public DNS name (not found, stopped,
-# # or running without a public interface).
-# if [[ -z "${PGWEB_PUBLIC_DNS}" || "${PGWEB_PUBLIC_DNS}" == "None" ]]; then
-#   echo "ERROR: ${PGWEB_INSTANCE_NAME} has no public DNS name"
-#   exit 1
-# fi
+# secret NAME: prints "<user> <password> <endpoint>" from a credentials secret.
+secret() {
+  aws secretsmanager get-secret-value --secret-id "$1" \
+    --query SecretString --output text \
+    | jq -r '"\(.user) \(.password) \(.endpoint)"'
+}
 
-# # ------------------------------------------------------------------------------
-# # DATABASE ENDPOINT RESOLUTION
-# # ------------------------------------------------------------------------------
-# # Resolve database connection endpoints used by pgweb.
-# #
-# # These endpoints are NOT required for pgweb to start, but are printed for
-# # convenience so the operator can easily copy/paste them when connecting
-# # pgweb to either backend.
-# #
-# # Both endpoints are resolved dynamically from AWS to avoid hardcoding
-# # DNS names that may change across environments.
-# # ------------------------------------------------------------------------------
+# ==============================================================================
+# RESOLVE AND WAIT FOR THE ADMIN UIS
+# ==============================================================================
+PMA_DNS="$(public_dns phpmyadmin-rds)"
+PGWEB_DNS="$(public_dns pgweb-deployment)"
 
-# # Aurora PostgreSQL cluster identifier (Terraform-managed)
-# # This should match the aws_rds_cluster identifier exactly.
-# CLUSTER_ID="aurora-postgres-cluster"
+if [ -z "${PMA_DNS}" ] || [ "${PMA_DNS}" = "None" ] ||
+   [ -z "${PGWEB_DNS}" ] || [ "${PGWEB_DNS}" = "None" ]; then
+  echo "ERROR: Could not resolve the phpMyAdmin or pgweb host."
+  exit 1
+fi
 
-# # Resolve the Aurora PostgreSQL writer endpoint.
-# # pgweb should always connect to the writer endpoint when targeting Aurora.
-# AURORA_ENDPOINT=$(aws rds describe-db-clusters \
-#   --region "${AWS_REGION}" \
-#   --db-cluster-identifier "${CLUSTER_ID}" \
-#   --query 'DBClusters[0].Endpoint' \
-#   --output text)
+PMA_URL="http://${PMA_DNS}/phpmyadmin/"
+PGWEB_URL="http://${PGWEB_DNS}/"
 
-# # Resolve the standalone RDS PostgreSQL instance endpoint.
-# # This is the primary connection address for the RDS-backed deployment.
-# RDS_ENDPOINT=$(aws rds describe-db-instances \
-#   --region "${AWS_REGION}" \
-#   --db-instance-identifier "postgres-rds-instance" \
-#   --query "DBInstances[0].Endpoint.Address" \
-#   --output text)
+wait_for_url "phpMyAdmin" "${PMA_URL}"
+wait_for_url "pgweb" "${PGWEB_URL}"
 
-# # ------------------------------------------------------------------------------
-# # DISPLAY RESULTS
-# # ------------------------------------------------------------------------------
+read -r MY_USER MY_PASSWORD MY_HOST <<<"$(secret mysql-credentials)"
+read -r PG_USER PG_PASSWORD PG_HOST <<<"$(secret postgres-credentials)"
 
-# echo "=========================================================================="
-# echo " PROJECT ENDPOINTS"
-# echo "=========================================================================="
-# echo
-# echo " PGWEB Application:"
-# echo "   http://${PGWEB_PUBLIC_DNS}"
-# echo
-# echo " RDS Instance:"
-# echo "   ${RDS_ENDPOINT}"
-# echo
-# echo " Aurora Instance:"
-# echo "   ${AURORA_ENDPOINT}"
-# echo
-# echo "=========================================================================="
+# ==============================================================================
+# DMS TASK AND TABLE STATISTICS
+# ==============================================================================
+TASK_ARN="$(aws dms describe-replication-tasks \
+  --filters "Name=replication-task-id,Values=${TASK_ID}" \
+  --query "ReplicationTasks[0].ReplicationTaskArn" --output text)"
+
+TASK_STATUS="$(aws dms describe-replication-tasks \
+  --filters "Name=replication-task-arn,Values=${TASK_ARN}" \
+  --query "ReplicationTasks[0].[Status,StopReason]" --output text \
+  | tr '\t' ' ')"
+
+STATS="$(aws dms describe-table-statistics \
+  --replication-task-arn "${TASK_ARN}" --output json)"
+
+# ==============================================================================
+# OUTPUT SUMMARY
+# ==============================================================================
+echo ""
+echo "========================================================================="
+echo "BUILD VALIDATION RESULTS"
+echo "========================================================================="
+echo ""
+echo "SOURCE: MySQL (phpMyAdmin)"
+printf "%-24s %s\n" "NOTE: phpMyAdmin URL:" "${PMA_URL}"
+printf "%-24s %s\n" "NOTE: Host:"           "${MY_HOST}"
+printf "%-24s %s\n" "NOTE: Database:"       "sakila"
+printf "%-24s %s\n" "NOTE: Username:"       "${MY_USER}"
+printf "%-24s %s\n" "NOTE: Password:"       "${MY_PASSWORD}"
+echo ""
+echo "TARGET: PostgreSQL (pgweb)"
+printf "%-24s %s\n" "NOTE: pgweb URL:"      "${PGWEB_URL}"
+printf "%-24s %s\n" "NOTE: Host:"           "${PG_HOST}"
+printf "%-24s %s\n" "NOTE: Port:"           "5432"
+printf "%-24s %s\n" "NOTE: Database:"       "postgres (schema sakila)"
+printf "%-24s %s\n" "NOTE: Username:"       "${PG_USER}"
+printf "%-24s %s\n" "NOTE: Password:"       "${PG_PASSWORD}"
+printf "%-24s %s\n" "NOTE: SSL mode:"       "require"
+echo ""
+printf "%-24s %s\n" "NOTE: DMS task:"       "${TASK_ID}: ${TASK_STATUS}"
+echo ""
+printf "  %-16s %10s  %-16s %s\n" "TABLE" "ROWS" "LOAD" "VALIDATION"
+echo "${STATS}" | jq -r '.TableStatistics | sort_by(.TableName)[]
+  | [.TableName, (.FullLoadRows|tostring), .TableState, .ValidationState]
+  | @tsv' \
+  | while IFS=$'\t' read -r t rows state val; do
+      printf "  %-16s %10s  %-16s %s\n" "$t" "$rows" "$state" "$val"
+    done
+echo ""
+
+# ==============================================================================
+# PASS / FAIL
+# ==============================================================================
+LOADED="$(echo "${STATS}" | jq '[.TableStatistics[]
+  | select(.TableState == "Table completed")] | length')"
+BAD="$(echo "${STATS}" | jq -r '[.TableStatistics[]
+  | select(.ValidationState != "Validated") | .TableName] | join(", ")')"
+
+if [ "${LOADED}" -ne "${EXPECTED_TABLES}" ]; then
+  echo "ERROR: ${LOADED} of ${EXPECTED_TABLES} Sakila tables loaded."
+  exit 1
+fi
+
+if [ -n "${BAD}" ]; then
+  echo "WARNING: Not validated: ${BAD}"
+  exit 1
+fi
+
+echo "NOTE: All ${EXPECTED_TABLES} tables loaded and validated."

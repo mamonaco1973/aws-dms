@@ -12,41 +12,54 @@ broad range of data types and relationships, making it a realistic migration
 source. The goal is to show DMS performing a heterogeneous full-load migration
 (MySQL → PostgreSQL) with automatic schema and data type conversion.
 
-The infrastructure is deployed in two phases:
+The infrastructure is deployed in two phases, each with its own local
+Terraform state:
 
-1. **RDS** — MySQL and PostgreSQL RDS instances, web admin UIs (phpMyAdmin for
-   MySQL source, pgweb for PostgreSQL target), VPC, secrets, and IAM.
-2. **DMS** — *(planned)* Replication instance, source/target endpoints, and a
-   full-load migration task from MySQL `sakila` to PostgreSQL.
+1. **RDS** (`01-rds/`) — MySQL and PostgreSQL RDS instances, web admin UIs
+   (phpMyAdmin for the MySQL source, pgweb for the PostgreSQL target), VPC,
+   secrets, and IAM.
+2. **DMS** (`02-dms/`) — DMS service roles, replication subnet group and
+   instance, source/target endpoints, and a full-load task from MySQL
+   `sakila` to PostgreSQL with data validation enabled.
 
 ## Project Structure
 
 ```
 aws-dms/
 ├── 01-rds/                    # Phase 1: RDS instances and admin UIs
-│   ├── data/                  # SQL query examples (reference only)
 │   ├── scripts/
-│   │   ├── install_pgweb.sh   # Installs pgweb on port 80; PostgreSQL target
-│   │   │                      #   starts empty — DMS populates it
-│   │   └── install-phpmyadmin.sh  # Installs phpMyAdmin on port 80; downloads
-│   │                              #   and loads Sakila into MySQL source
+│   │   ├── install_pgweb.sh   # pgweb 0.17.0 on port 80; target starts empty
+│   │   └── install-phpmyadmin.sh  # phpMyAdmin on port 80; loads Sakila into
+│   │                              #   MySQL; writes /root/sakila.status
 │   ├── main.tf                # AWS provider (us-east-2)
 │   ├── networking.tf          # VPC 10.0.0.0/24, two public subnets
 │   │                          #   (us-east-2a/2b), IGW, route table
-│   ├── postgres.tf            # PostgreSQL RDS instance + DB subnet group
+│   ├── postgres.tf            # PostgreSQL 18 RDS instance + DB subnet group
 │   ├── mysql.tf               # MySQL 8.4 RDS instance + parameter group
-│   ├── pgweb.tf               # pgweb EC2 (Ubuntu 24.04, t3.medium)
-│   ├── phypmyadmin.tf         # phpMyAdmin EC2 (Ubuntu 24.04, t3.medium)
+│   ├── pgweb.tf               # Ubuntu 26.04 AMI lookup; pgweb EC2
+│   ├── phpmyadmin.tf          # phpMyAdmin EC2 (Ubuntu 26.04, t3.medium)
 │   ├── secret.tf              # Random passwords; Secrets Manager entries for
 │   │                          #   postgres-credentials and mysql-credentials
-│   ├── security.tf            # rds_sg (TCP/5432), http_sg (TCP/80)
+│   ├── security.tf            # rds_sg (TCP/3306, TCP/5432), http_sg (TCP/80)
 │   └── role.tf                # IAM role EC2SSMRole-PGWeb-Admin with SSM
 │                              #   access for pgweb and phpMyAdmin instances
-├── apply.sh                   # Provisions 01-rds then calls validate.sh
-├── check_env.sh               # Validates aws, terraform, jq in PATH and
-│                              #   AWS CLI authentication
-├── destroy.sh                 # Tears down all infrastructure
-└── validate.sh                # Prints pgweb and RDS endpoint URLs
+├── 02-dms/                    # Phase 2: the migration
+│   ├── main.tf                # AWS + time providers (us-east-2)
+│   ├── data.tf                # Looks up rds-vpc, subnets and both secrets
+│   │                          #   by name (no shared state with 01-rds)
+│   ├── iam.tf                 # dms-vpc-role, dms-cloudwatch-logs-role,
+│   │                          #   30s IAM propagation wait
+│   ├── security.tf            # dms-sg (egress only)
+│   ├── dms.tf                 # Subnet group, replication instance, MySQL
+│   │                          #   source + Postgres target endpoints, task
+│   └── outputs.tf             # ARNs used by apply.sh
+├── apply.sh                   # 01-rds, wait for Sakila (SSM), 02-dms, test
+│                              #   endpoints, run task, validate.sh
+├── check_env.sh               # Validates aws, terraform, jq and AWS auth
+├── destroy.sh                 # Stops task if running; 02-dms then 01-rds
+├── validate.sh                # URLs, sign-in fields, per-table DMS stats;
+│                              #   fails unless all 16 tables validated
+└── make_diagram.py            # Generates architecture-{light,dark}.svg
 ```
 
 ## Deployment Workflow
@@ -55,19 +68,22 @@ aws-dms/
 
 - `terraform` >= 1.5.0
 - `aws` CLI configured with credentials for us-east-2
-- `jq`
+- `jq`, `curl`
 
 ### Deploy
 
 ```bash
-./check_env.sh   # Validate tools and AWS credentials
-./apply.sh       # Provision 01-rds then print endpoints
+./apply.sh       # check_env, 01-rds, wait for Sakila, 02-dms, run task,
+                 #   validate.sh
 ```
+
+Re-running `apply.sh` is safe: a task that already ran is restarted with
+`reload-target`.
 
 ### Destroy
 
 ```bash
-./destroy.sh     # Full cleanup
+./destroy.sh     # Stop task if running, destroy 02-dms, then 01-rds
 ```
 
 ## Phase Details
@@ -80,45 +96,52 @@ aws-dms/
 - Internet Gateway and route table for public access
 
 **MySQL RDS** (`mysql-rds-instance`) — DMS source:
-- Engine: MySQL 8.4, `db.t4g.micro`, `gp3`
-- Multi-AZ standby enabled; publicly accessible
+- Engine: MySQL 8.4, `db.t4g.micro`, `gp3`, single-AZ; publicly accessible
 - Master user: `admin`; initial database: `mydb`
-- Custom parameter group: `log_bin_trust_function_creators = 1`
+- Custom parameter group: `log_bin_trust_function_creators = 1` (Sakila's
+  schema script creates triggers and functions; RDS admin has no SUPER)
 - Credentials in Secrets Manager: `mysql-credentials`
   (`user`, `password`, `endpoint`)
 
 **PostgreSQL RDS** (`postgres-rds-instance`) — DMS target:
-- Engine: PostgreSQL (default latest version), `db.t4g.micro`, `gp3`
-- Multi-AZ standby enabled; publicly accessible
+- Engine: PostgreSQL 18 (latest minor), `db.t4g.micro`, `gp3`, single-AZ;
+  publicly accessible; forces SSL
 - Master user: `postgres`; database: `postgres`
-- Starts empty — DMS creates the Sakila schema and loads all data
+- Starts empty — DMS creates the `sakila` schema and loads all data
 - Credentials in Secrets Manager: `postgres-credentials`
   (`user`, `password`, `endpoint`)
 
 **phpMyAdmin EC2** (`phpmyadmin-rds`) — source admin UI:
-- Ubuntu 24.04, `t3.medium`, `rds-subnet-1`, public IP
-- `install-phpmyadmin.sh` at boot:
-  - Installs phpMyAdmin on TCP/80, connecting to the MySQL RDS endpoint
-  - Downloads `sakila-db.zip` from `downloads.mysql.com`
-  - Loads `sakila-schema.sql` then `sakila-data.sql` into MySQL `sakila`
-    database — this is the DMS migration source
+- Ubuntu 26.04 (PHP 8.5), `t3.medium`, `rds-subnet-1`, public IP
+- `install-phpmyadmin.sh` at boot (Terraform `templatefile`):
+  - Installs phpMyAdmin on TCP/80 (root redirects to `/phpmyadmin/`)
+  - Downloads `sakila-db.zip` from `downloads.mysql.com` and loads
+    `sakila-schema.sql` then `sakila-data.sql` into MySQL `sakila`
+  - Writes `/root/sakila.status`: `done`, or `failed` via an ERR trap;
+    `apply.sh` reads it over SSM Run Command before starting DMS
 
 **pgweb EC2** (`pgweb-deployment`) — target admin UI:
-- Ubuntu 24.04, `t3.medium`, `rds-subnet-1`, public IP
-- `install_pgweb.sh` at boot: installs pgweb as a systemd service on
-  TCP/80; connects to PostgreSQL RDS; no data pre-loaded (DMS populates it)
+- Ubuntu 26.04, `t3.medium`, `rds-subnet-1`, public IP
+- `install_pgweb.sh` (plain `file()`, not a template): pgweb 0.17.0 as a
+  systemd service on TCP/80; starts unconnected (sign in from its form)
 
-### Phase 2 — DMS (`02-dms/`) — us-east-2 *(planned)*
+### Phase 2 — DMS (`02-dms/`) — us-east-2
 
-Planned resources:
-- **DMS replication subnet group** — spans both RDS subnets
-- **DMS replication instance** — placed in the VPC
-- **Source endpoint** — MySQL: `mysql-rds-instance`, port 3306,
-  database `sakila`, user `admin`
-- **Target endpoint** — PostgreSQL: `postgres-rds-instance`, port 5432,
-  database `postgres`, user `postgres`
-- **Replication task** — full-load migration, `TargetTablePrepMode =
-  DROP_AND_CREATE`, migration type `full-load`
+- **IAM**: `dms-vpc-role` (AmazonDMSVPCManagementRole) and
+  `dms-cloudwatch-logs-role` (AmazonDMSCloudWatchLogsRole). Fixed,
+  account-wide names that DMS looks up; a `time_sleep` waits 30s for IAM
+  propagation before the subnet group is created.
+- **Replication subnet group** `dms-subnet-group` — both rds-vpc subnets
+- **Replication instance** `dms-replication-instance` — `dms.t3.medium`,
+  engine 3.6.1, 50 GB, single-AZ, not publicly accessible, `dms-sg`
+- **Source endpoint** `mysql-source` — MySQL, port 3306, database `sakila`,
+  credentials from `mysql-credentials`, `ssl_mode = none`
+- **Target endpoint** `postgres-target` — PostgreSQL, port 5432, database
+  `postgres`, credentials from `postgres-credentials`, `ssl_mode = require`
+- **Replication task** `sakila-full-load` — `full-load`, selection rule
+  `sakila.%`, `TargetTablePrepMode = DROP_AND_CREATE`, limited LOB mode
+  (64 KB), row-level validation, CloudWatch logging. Created stopped
+  (`start_replication_task = false`); `apply.sh` starts it.
 
 ## Sakila Database
 
@@ -134,36 +157,46 @@ Key tables migrated by DMS:
 | `inventory` | 4581 | Physical copies |
 | `customer` | 599 | Customer records |
 | `rental` | 16044 | Rental transactions |
-| `payment` | 14596 | Payment records |
-| `address` / `city` / `country` | ~600/600/109 | Location data |
+| `payment` | 16044 | Payment records |
+| `address` / `city` / `country` | 603/600/109 | Location data |
 
-DMS handles MySQL → PostgreSQL type mapping automatically: `TINYINT(1)` →
-`boolean`, `DATETIME` → `timestamp`, inline `ENUM` → `character varying`,
-`AUTO_INCREMENT` → integer (sequences not created by default). Stored
-procedures and triggers are not migrated — full-load moves table data only.
+Type mapping DMS 3.6.1 produced on PostgreSQL 18 (checked on a live run):
+
+| MySQL (Sakila) | PostgreSQL | Example |
+|---|---|---|
+| `SMALLINT/MEDIUMINT/INT` (signed) | `smallint`/`integer` | `actor.actor_id` |
+| `MEDIUMINT UNSIGNED` | `bigint` (widened for the unsigned range) | `rental.inventory_id` |
+| `TINYINT(1)` / `BOOLEAN` | `smallint` (not boolean) | `customer.active` |
+| `YEAR` | `smallint` | `film.release_year` |
+| `DECIMAL` | `numeric` | `payment.amount` |
+| `DATETIME` / `TIMESTAMP` | `timestamp without time zone` | `rental.rental_date` |
+| `ENUM` | `varchar(n)`, n = longest value | `film.rating` → `varchar(5)` |
+| `SET` | `varchar(n)`, comma-separated | `film.special_features` |
+| `TEXT` | `varchar(65535)` | `film.description` |
+| `BLOB` | `bytea` | `staff.picture` |
+| `GEOMETRY` | `bytea` (MySQL internal WKB, 25 bytes per point) | `address.location` |
+
+Only tables and primary keys move (16 PKs). No foreign keys, secondary
+indexes, defaults or AUTO_INCREMENT sequences are created, and views,
+triggers, procedures and functions stay on MySQL.
 
 ## Important Notes
 
-- **MySQL security group gap**: `rds_sg` currently only opens TCP/5432
-  (PostgreSQL). MySQL RDS uses `rds_sg` but listens on TCP/3306. Port 3306
-  must be added to `rds_sg` ingress before phpMyAdmin or DMS can reach MySQL.
+- **Phase order**: 02-dms finds 01-rds resources by name (`rds-vpc`,
+  `rds-subnet-1/2`, both secrets). Apply 01-rds first, destroy it last.
 
-- **DMS replication instance networking**: The DMS replication instance must
-  be in the same VPC (`rds-vpc`) as both RDS instances. The replication
-  instance's security group must be allowed to reach port 3306 (MySQL source)
-  and port 5432 (PostgreSQL target) in `rds_sg`.
+- **Wait for Sakila before starting DMS**: the load runs in the
+  phpMyAdmin host's user data after Terraform returns. Starting the task
+  earlier copies a partial database. `apply.sh` polls
+  `/root/sakila.status` over SSM.
 
-- **DMS creates the target schema**: With `TargetTablePrepMode = DROP_AND_CREATE`
-  DMS introspects the MySQL source and creates corresponding tables on
-  PostgreSQL automatically. No pre-created schema is needed on the target.
+- **DMS creates the target schema**: with `DROP_AND_CREATE`, DMS builds
+  each target table from the source definition in a `sakila` schema. Only
+  tables and primary keys move (see the type table above).
 
-- **`log_bin_trust_function_creators`**: Set to `1` on the MySQL parameter
-  group. Required for DMS to create helper routines on the MySQL source
-  during migration setup.
-
-- **validate.sh references Aurora**: The current `validate.sh` attempts to
-  resolve an `aurora-postgres-cluster` endpoint that does not exist in this
-  project. This should be cleaned up when the script is updated for Phase 2.
+- **Account-wide DMS roles**: `dms-vpc-role` and `dms-cloudwatch-logs-role`
+  are created and destroyed by this lab. If another stack in the account
+  owns them, import them or remove `02-dms/iam.tf`.
 
 - **Region**: This project uses `us-east-2` (Ohio), not `us-east-1`.
   All `AWS_DEFAULT_REGION` exports and Terraform provider configs must
@@ -180,6 +213,8 @@ procedures and triggers are not migrated — full-load moves table data only.
 
 | Resource | Purpose |
 |---|---|
+| `dms-vpc-role` | Lets DMS manage the replication instance's ENIs |
+| `dms-cloudwatch-logs-role` | Lets the DMS task write CloudWatch logs |
 | `EC2SSMRole-PGWeb-Admin` | EC2 instance role for pgweb and phpMyAdmin |
 | `AmazonSSMManagedInstanceCore` | SSM Session Manager access |
 | `AmazonSSMFullAccess` | Full SSM access (should be scoped down for prod) |

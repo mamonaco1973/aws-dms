@@ -1,7 +1,8 @@
 # ===============================================================================
 # VPC CONFIGURATION FOR RDS INFRASTRUCTURE
 # ===============================================================================
-# Defines the networking foundation required for RDS and Aurora resources,
+# Defines the networking foundation for the RDS instances, the admin hosts
+# and the DMS replication instance,
 # including the VPC, public subnets, routing, and internet connectivity.
 # ===============================================================================
 

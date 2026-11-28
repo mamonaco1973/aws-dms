@@ -1,13 +1,12 @@
 # ==============================================================================
-# FETCH UBUNTU 24.04 AMI (PGWEB HOST)
+# FETCH UBUNTU 26.04 AMI (PGWEB AND PHPMYADMIN HOSTS)
 # ==============================================================================
-# Retrieves the Canonical-published Ubuntu 24.04 AMI ID from AWS Systems
-# Manager Parameter Store. This AMI is used for the pgweb EC2 instance
-# that provides a web UI for PostgreSQL administration.
+# Retrieves the Canonical-published Ubuntu 26.04 AMI ID from AWS Systems
+# Manager Parameter Store. Both admin hosts (pgweb and phpMyAdmin) use it.
 # ==============================================================================
 
-data "aws_ssm_parameter" "ubuntu_24_04" {
-  name = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
+data "aws_ssm_parameter" "ubuntu_26_04" {
+  name = "/aws/service/canonical/ubuntu/server/26.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
 }
 
 # ==============================================================================
@@ -26,7 +25,7 @@ data "aws_ami" "ubuntu_ami" {
 
   filter {
     name   = "image-id"
-    values = [data.aws_ssm_parameter.ubuntu_24_04.value]
+    values = [data.aws_ssm_parameter.ubuntu_26_04.value]
   }
 }
 
@@ -37,7 +36,7 @@ data "aws_ami" "ubuntu_ami" {
 #   Hosts pgweb, a lightweight web UI for interacting with PostgreSQL.
 #
 # Architecture:
-#   - Connects to Aurora PostgreSQL and standalone RDS PostgreSQL.
+#   - Connects to the PostgreSQL RDS instance, the DMS migration target.
 #   - Intended for administrative and demo use only.
 #   - Access may be restricted via security groups or SSM.
 # ==============================================================================
@@ -47,7 +46,7 @@ resource "aws_instance" "pgweb-instance" {
   # ----------------------------------------------------------------------------
   # AMI AND INSTANCE TYPE
   # ----------------------------------------------------------------------------
-  # Uses the latest Ubuntu 24.04 AMI resolved via SSM.
+  # Uses the latest Ubuntu 26.04 AMI resolved via SSM.
   # Instance size is suitable for pgweb and light admin workloads.
   # ----------------------------------------------------------------------------
   ami           = data.aws_ami.ubuntu_ami.id
@@ -74,18 +73,10 @@ resource "aws_instance" "pgweb-instance" {
   # ----------------------------------------------------------------------------
   # USER DATA
   # ----------------------------------------------------------------------------
-  # Cloud-init script that installs pgweb and configures connections to:
-  #   - Aurora PostgreSQL
-  #   - Standalone RDS PostgreSQL
-  #
-  # Credentials and endpoints are injected at boot time.
+  # Cloud-init script that installs pgweb as a systemd service. pgweb starts
+  # unconnected; you sign in to the PostgreSQL target from its login form.
   # ----------------------------------------------------------------------------
-  user_data = templatefile("${path.module}/scripts/install_pgweb.sh", {
-    RDS_ENDPOINT    = split(":", aws_db_instance.postgres_rds.endpoint)[0]
-    RDS_USER        = "postgres"
-    RDS_PASSWORD    = random_password.postgres_password.result
-    RDS_PORT        = 5432
-  })
+  user_data = file("${path.module}/scripts/install_pgweb.sh")
 
   # ----------------------------------------------------------------------------
   # TAGS
@@ -95,6 +86,4 @@ resource "aws_instance" "pgweb-instance" {
   tags = {
     Name = "pgweb-deployment"
   }
-
-
 }

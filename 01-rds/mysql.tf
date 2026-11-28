@@ -6,8 +6,9 @@
 #
 # Notes:
 # - Uses a burstable instance class for cost efficiency.
-# - Multi-AZ is enabled for automatic failover.
-# - This is NOT Aurora; storage and scaling characteristics differ.
+# - Single-AZ: this is the DMS source in a short-lived lab, so a standby
+#   would only add build time and cost.
+# - Sakila is loaded by the phpMyAdmin host at boot.
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -79,8 +80,8 @@ resource "aws_db_instance" "mysql_rds" {
   # ----------------------------------------------------------------------------
   # HIGH AVAILABILITY
   # ----------------------------------------------------------------------------
-  # Enable Multi-AZ for automatic failover.
-  multi_az = true
+  # Single-AZ; a standby adds nothing to a migration demo.
+  multi_az = false
 
   # ----------------------------------------------------------------------------
   # BACKUPS / LIFECYCLE
@@ -134,7 +135,8 @@ resource "aws_db_parameter_group" "mysql_custom_params" {
   # ----------------------------------------------------------------------------
   # PARAMETERS
   # ----------------------------------------------------------------------------
-  # Allow creation of stored functions without SUPER privilege.
+  # Allow creation of stored functions and triggers without SUPER. Sakila's
+  # schema script creates both, and the RDS admin user has no SUPER.
   parameter {
     name  = "log_bin_trust_function_creators"
     value = "1"

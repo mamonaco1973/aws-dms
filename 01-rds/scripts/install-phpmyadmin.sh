@@ -3,27 +3,36 @@
 # File: install-phpmyadmin.sh
 #
 # Purpose:
-#   Fully non-interactive installation of phpMyAdmin on Ubuntu 24.04
-#   configured for MySQL
+#   Non-interactive install of phpMyAdmin on Ubuntu 26.04, pointed at the
+#   MySQL RDS instance, then loads the Sakila sample database into it. Sakila
+#   is the DMS migration source.
 #
 # Notes:
-#   - NO local MySQL/MariaDB installation
+#   - NO local MySQL/MariaDB installation; only the client
 #   - dbconfig-common explicitly disabled
-#   - Apache exposed normally (no IP restrictions)
+#   - Writes /root/sakila.status: "done" after a clean load, "failed" if any
+#     step fails. apply.sh polls this file over SSM before starting DMS.
+#   - Rendered by Terraform templatefile(): a doubled dollar sign before a
+#     brace is a bash expansion; DB_* placeholders are filled by Terraform.
 # ================================================================================
 
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-# --------------------------------------------------------------------------------
-# Update system
-# --------------------------------------------------------------------------------
-apt update -y
+STATUS_FILE=/root/sakila.status
+LOG=/root/userdata.log
 
 # --------------------------------------------------------------------------------
-# Install Apache + PHP + required extensions
+# Failure marker
+# Any error from here on marks the load failed so apply.sh stops waiting.
 # --------------------------------------------------------------------------------
-apt install -y \
+trap 'echo failed > "$STATUS_FILE"' ERR
+
+# --------------------------------------------------------------------------------
+# Install Apache + PHP + required extensions + MySQL client
+# --------------------------------------------------------------------------------
+apt-get update -y
+apt-get install -y \
   apache2 \
   php \
   libapache2-mod-php \
@@ -31,26 +40,23 @@ apt install -y \
   php-mbstring \
   php-zip \
   php-gd \
-  php-json \
   php-curl \
   unzip \
+  wget \
   mysql-client
 
 # --------------------------------------------------------------------------------
 # Preseed phpMyAdmin debconf answers (NO PROMPTS)
 # --------------------------------------------------------------------------------
-echo "phpmyadmin phpmyadmin/dbconfig-install boolean false" | sudo debconf-set-selections
-echo "phpmyadmin phpmyadmin/reconfigure-webserver multiselect apache2" | sudo debconf-set-selections
+echo "phpmyadmin phpmyadmin/dbconfig-install boolean false" | debconf-set-selections
+echo "phpmyadmin phpmyadmin/reconfigure-webserver multiselect apache2" | debconf-set-selections
+
+apt-get install -y phpmyadmin
 
 # --------------------------------------------------------------------------------
-# Install phpMyAdmin non-interactively
+# Point phpMyAdmin at the MySQL RDS endpoint with cookie sign-in
 # --------------------------------------------------------------------------------
-apt install -y phpmyadmin
-
-# --------------------------------------------------------------------------------
-# Configure phpMyAdmin for Aurora
-# --------------------------------------------------------------------------------
-sudo tee /etc/phpmyadmin/config.inc.php >/dev/null <<EOF
+tee /etc/phpmyadmin/config.inc.php >/dev/null <<EOF
 <?php
 \$cfg['blowfish_secret'] = '$(openssl rand -hex 16)';
 
@@ -64,56 +70,48 @@ sudo tee /etc/phpmyadmin/config.inc.php >/dev/null <<EOF
 EOF
 
 # --------------------------------------------------------------------------------
-# Enable required Apache modules
+# Enable the PHP module for whatever PHP version the release ships
+# (8.5 on 26.04), plus rewrite.
 # --------------------------------------------------------------------------------
-sudo a2enmod php8.3 rewrite
+PHP_VER="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')"
+a2enmod "php$${PHP_VER}" rewrite
 
 # --------------------------------------------------------------------------------
 # Redirect root URL to phpMyAdmin
 # Allows http://<host>/ to work in addition to http://<host>/phpmyadmin/
 # --------------------------------------------------------------------------------
 echo 'RedirectMatch ^/$ /phpmyadmin/' > /etc/apache2/conf-available/root-redirect.conf
-sudo a2enconf root-redirect
+a2enconf root-redirect
+systemctl restart apache2
+
+echo "NOTE: phpMyAdmin installed; database endpoint ${DB_ENDPOINT}" >> "$LOG"
 
 # --------------------------------------------------------------------------------
-# Restart Apache
+# Load the Sakila sample database (the DMS source)
 # --------------------------------------------------------------------------------
-sudo systemctl restart apache2
-
-# --------------------------------------------------------------------------------
-# Final status
-# --------------------------------------------------------------------------------
-echo "==================================================================" >> /root/userdata.log 2>&1
-echo "phpMyAdmin installed and configured (NO PROMPTS)" >> /root/userdata.log 2>&1
-echo "Database endpoint : ${DB_ENDPOINT}" >> /root/userdata.log 2>&1
-echo "Access URL        : http://<INSTANCE_IP>/phpmyadmin" >> /root/userdata.log 2>&1
-echo "==================================================================" >> /root/userdata.log 2>&1
-
-# --------------------------------------------------------------------------------
-# Load the sample database
-# --------------------------------------------------------------------------------
-
 cd /tmp
 wget -q https://downloads.mysql.com/docs/sakila-db.zip
-unzip sakila-db.zip  >> /root/userdata.log 2>&1
-cd sakila-db 
+unzip -o sakila-db.zip >> "$LOG" 2>&1
+cd sakila-db
 
-USER=${DB_USER}
-PASSWORD=${DB_PASSWORD}
-ENDPOINT=${DB_ENDPOINT}
+# Pass the password through the environment, not the command line.
+export MYSQL_PWD='${DB_PASSWORD}'
+MYSQL=(mysql -h "${DB_ENDPOINT}" -P "${DB_PORT}" -u "${DB_USER}")
 
-# Log endpoint information.
-echo "NOTE: Primary RDS Endpoint: $ENDPOINT"  >> /root/userdata.log 2>&1
-echo "NOTE: Loading 'sakila' data into RDS"  >> /root/userdata.log 2>&1
+# RDS can still be finishing its first backup when the host boots; retry the
+# first connection for up to ten minutes.
+for i in $(seq 1 60); do
+  if "$${MYSQL[@]}" -e "SELECT 1" >/dev/null 2>&1; then
+    break
+  fi
+  echo "NOTE: Waiting for MySQL ($i/60)" >> "$LOG"
+  sleep 10
+done
 
-# Create the Sakila database if it does not already exist.
-mysql -h "$ENDPOINT" -u "$USER" -p"$PASSWORD" \
-  -e "CREATE DATABASE IF NOT EXISTS sakila;" >> /root/userdata.log 2>&1
+echo "NOTE: Loading 'sakila' into ${DB_ENDPOINT}" >> "$LOG"
+"$${MYSQL[@]}" -e "CREATE DATABASE IF NOT EXISTS sakila;" >> "$LOG" 2>&1
+"$${MYSQL[@]}" sakila < sakila-schema.sql >> "$LOG" 2>&1
+"$${MYSQL[@]}" sakila < sakila-data.sql >> "$LOG" 2>&1
 
-# Load Sakila schema.
-mysql -h "$ENDPOINT" -u "$USER" -p"$PASSWORD" sakila \
-  < sakila-schema.sql >> /root/userdata.log 2>&1 || true
-
-# Load Sakila data.
-mysql -h "$ENDPOINT" -u "$USER" -p"$PASSWORD" sakila \
-  < sakila-data.sql >> /root/userdata.log 2>&1
+echo "NOTE: Sakila load complete" >> "$LOG"
+echo done > "$STATUS_FILE"

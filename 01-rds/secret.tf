@@ -2,7 +2,8 @@
 # SECURELY GENERATE AND STORE CREDENTIALS FOR RDS
 # ===============================================================================
 # Generates random passwords and stores database credentials securely in
-# AWS Secrets Manager for both Aurora and standalone RDS instances.
+# AWS Secrets Manager for both RDS instances. The DMS endpoints in 02-dms
+# read their credentials from these secrets.
 # ===============================================================================
 
 # ------------------------------------------------------------------------------

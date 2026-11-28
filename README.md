@@ -1,203 +1,261 @@
-## Deploying PostgreSQL in AWS — Quick Start
+# AWS DMS: migrating MySQL to PostgreSQL
 
-This project is a **quick start guide** to deploying PostgreSQL on AWS using
-fully managed database services. In just a few steps, you’ll provision working
-PostgreSQL backends using **Amazon RDS for PostgreSQL** and
-**Amazon Aurora PostgreSQL-Compatible Edition**—no manual database setup
-required.
+A heterogeneous migration with **AWS Database Migration Service**, built
+with Terraform and run end to end by one script. The source is
+[Sakila](https://dev.mysql.com/doc/sakila/en/), MySQL's DVD-rental sample
+database, on **RDS for MySQL 8.4**. The target is an empty **RDS for
+PostgreSQL 18** instance. A DMS full-load task creates the tables on
+PostgreSQL, copies every row, then checks each table against the source
+row by row. **phpMyAdmin** shows the source and **pgweb** shows the
+target, so you can compare the two sides in a browser.
 
-The goal here isn’t deep comparison or tuning. It’s to give you **immediately
-usable PostgreSQL endpoints** built with infrastructure as code, following AWS
-best practices for managed databases.
+| Piece | Where | Role |
+|---|---|---|
+| **MySQL source** | `rds-subnet-1`/`-2` | `mysql-rds-instance`, MySQL 8.4, `db.t4g.micro`; holds `sakila` |
+| **PostgreSQL target** | `rds-subnet-1`/`-2` | `postgres-rds-instance`, PostgreSQL 18, `db.t4g.micro`; starts empty |
+| **Replication instance** | `rds-subnet-1`/`-2`, no public IP | `dms-replication-instance`, `dms.t3.medium`, engine 3.6.1 |
+| **Endpoints** | DMS | `mysql-source` (database `sakila`) and `postgres-target` (database `postgres`, SSL required) |
+| **Task** | DMS | `sakila-full-load`: full load, drop-and-create, row-level validation |
+| **phpmyadmin-rds** | `rds-subnet-1` | Ubuntu 26.04, `t3.medium`; phpMyAdmin for the source, and loads Sakila at boot |
+| **pgweb-deployment** | `rds-subnet-1` | Ubuntu 26.04, `t3.medium`; pgweb 0.17.0 for the target |
+| **Secrets Manager** | regional | `mysql-credentials` and `postgres-credentials`: user, password, endpoint |
 
-You’ll deploy:
-- A standalone PostgreSQL instance using Amazon RDS  
-- A highly available PostgreSQL cluster using Amazon Aurora  
+## Architecture
 
-To make the environment instantly testable with [pgweb](https://github.com/sosedoff/pgweb), the project also loads the
-[Pagila](https://www.postgresql.org/ftp/projects/pgFoundry/dbsamples/pagila/)
-sample database—a realistic PostgreSQL dataset based on a fictional DVD rental
-store—so you can validate connectivity, run queries, and explore the database
-right away.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="architecture-dark.svg">
+  <img alt="apply.sh polls the phpMyAdmin host over SSM until it has loaded the Sakila sample database into the MySQL 8.4 RDS source, then starts the DMS task and polls it. The DMS replication instance reads every Sakila table from MySQL and creates and fills matching tables in the sakila schema on the PostgreSQL 18 RDS target, using credentials from Secrets Manager and writing its log to CloudWatch Logs. A browser reaches phpMyAdmin for the source and pgweb for the target over HTTP." src="architecture-light.svg">
+</picture>
 
-If you want a fast, repeatable way to stand up PostgreSQL on AWS for demos,
-learning, or prototyping, this project gets you there in minutes.
+Regenerate with `python3 make_diagram.py`.
 
-![diagram](aws-postgres.png)
+- **`01-rds/`** is the network (`rds-vpc`, 10.0.0.0/24, with `rds-subnet-1`
+  in us-east-2a and `rds-subnet-2` in us-east-2b), both databases, the
+  credentials, and the two admin hosts.
+- **`02-dms/`** is the migration: the two DMS service roles, the replication
+  subnet group and instance, both endpoints, and the task. It has its own
+  Terraform state and finds everything from `01-rds/` by name.
 
-## What You'll Learn
+## How it runs
 
-- The core differences between RDS PostgreSQL and Aurora PostgreSQL
-- How to provision each database using Terraform
-- The distinction between Aurora readers and RDS read replicas
-- Best practices for security, scalability, and infrastructure-as-code deployment
+`apply.sh` runs these steps in order:
 
-## Comparison of RDS for PostgreSQL and Aurora PostgreSQL
+1. **Phase 1.** Terraform builds `01-rds/`. Each database gets a
+   24-character password, stored in its secret.
+2. **Load the source.** The phpMyAdmin host's user data installs phpMyAdmin
+   and the MySQL client, downloads Sakila and loads its schema and data. It
+   then writes `/root/sakila.status` (`done` or `failed`). This happens after
+   Terraform returns, so `apply.sh` reads that file over SSM Run Command and
+   waits for `done`. Starting DMS earlier would copy a half-loaded database.
+3. **Phase 2.** Terraform builds `02-dms/`. It first creates `dms-vpc-role`
+   and `dms-cloudwatch-logs-role`, waits 30 seconds for IAM to propagate,
+   then creates the subnet group, the replication instance (about 10
+   minutes), the endpoints and the task. The task is created stopped.
+4. **Test the endpoints.** `aws dms test-connection` from the replication
+   instance to each database. A network, password or SSL problem shows up
+   here, by name, before any data moves.
+5. **Run the task.** `start-replication` on a new task. On a re-run the task
+   has already finished, so it gets `reload-target` instead, which reloads
+   every table from scratch.
+6. **Wait.** The load itself takes about a minute. Validation then compares
+   every row on both sides, and the task stops by itself with
+   `FULL_LOAD_ONLY_FINISHED`.
+7. **Validate.** `validate.sh` prints the results below.
 
-When deploying PostgreSQL on AWS, Amazon RDS for PostgreSQL and Amazon Aurora PostgreSQL-Compatible Edition are two fully managed options. Both simplify database management, but they differ in architecture, performance, and cost. This document compares them to help you choose the right service for your application.
+### The task
 
-### Overview
+| Setting | Value | Why |
+|---|---|---|
+| Migration type | `full-load` | One copy, then stop. No ongoing replication, so MySQL needs no binlog settings. |
+| Table mapping | include `sakila.%` | Every table. Views, triggers, procedures and functions aren't tables, so they don't move. |
+| `TargetTablePrepMode` | `DROP_AND_CREATE` | DMS builds each target table from the source definition, so PostgreSQL needs no schema up front, and a re-run starts clean. |
+| LOB mode | limited, 64 KB | Covers `staff.picture` (BLOB) and `address.location` (GEOMETRY). |
+| Validation | row level | After each table loads, DMS compares source and target row by row and records `Validated` or the mismatch count. |
+| Logging | on | The task log goes to CloudWatch Logs (`dms-tasks-dms-replication-instance`). |
 
-- **Amazon RDS for PostgreSQL**: A managed service offering standard PostgreSQL with automated backups, patching, and scaling. Ideal for cost-effective, general-purpose workloads.
+## What DMS changes on the way
 
-- **Amazon Aurora PostgreSQL**: A high-performance, PostgreSQL-compatible engine with distributed storage, designed for scalability and enterprise-grade applications.
+DMS converts the schema as well as copying data, and the result isn't a
+faithful copy of the MySQL design. These are the types it produced on this
+lab's last run:
 
-## Key Differences
+| MySQL (Sakila) | PostgreSQL | Example |
+|---|---|---|
+| `SMALLINT`, `MEDIUMINT`, `INT` (signed) | `smallint`, `integer` | `actor.actor_id` |
+| `MEDIUMINT UNSIGNED` | `bigint`, widened to hold the unsigned range | `rental.inventory_id` |
+| `TINYINT(1)` / `BOOLEAN` | `smallint`, **not** `boolean` | `customer.active` |
+| `YEAR` | `smallint` | `film.release_year` |
+| `DECIMAL` | `numeric` | `payment.amount` |
+| `DATETIME`, `TIMESTAMP` | `timestamp without time zone` | `rental.rental_date` |
+| `ENUM` | `varchar(n)`, n = the longest value | `film.rating` → `varchar(5)` |
+| `SET` | `varchar(n)`, values comma-separated | `film.special_features` |
+| `TEXT` | `varchar(65535)` | `film.description` |
+| `BLOB` | `bytea` | `staff.picture` |
+| `GEOMETRY` | `bytea` (MySQL's internal format, not PostGIS) | `address.location` |
 
-| **Aspect**                     | **Amazon RDS for PostgreSQL**                                                                                                    | **Amazon Aurora PostgreSQL-Compatible**                                                                                                                |
-|--------------------------------|----------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **Architecture and Storage**   | Standard PostgreSQL with EBS storage; storage provisioned manually (up to 64 TB) and scaling may involve downtime               | Distributed storage across multiple AZs; auto-scaling up to 128 TB with no downtime                                                                    |
-| **Performance**                | Reliable for standard workloads; limited by EBS and single-instance architecture                                                | Up to 5× throughput; features like parallel query execution                                                                                             |
-| **High Availability & Replication** | Multi-AZ deployments; failover in 60–120 seconds; asynchronous read replicas                                                     | Faster failover (<30 s); up to 15 low-latency read replicas; Aurora Global Database for cross-region replication                                        |
-| **Scalability**                | Vertical scaling and read replicas; storage scaling may involve downtime                                                        | Seamless compute and storage scaling; Aurora Serverless supports variable workloads                                                                     |
-| **Cost**                       | More affordable for smaller, predictable workloads                                                                              | Higher cost reflecting advanced performance; Aurora Serverless can reduce costs for variable usage                                                     |
-| **Features & Compatibility**   | Full PostgreSQL compatibility with most extensions                                                                              | PostgreSQL-compatible but may lack some extensions; unique features such as Backtrack and parallel query                                               |
-| **Backup & Recovery**          | Automated backups (up to 35 days) and point-in-time recovery; slower restores for large databases                               | Faster backups and restores; Backtrack enables near-instant point-in-time recovery                                                                     |
-| **Use Cases**                  | Best for cost-conscious, general-purpose workloads and development environments                                                 | Ideal for high-performance, mission-critical workloads; Serverless option for variable demand                                                          |
+What DMS doesn't bring over:
 
+- **Foreign keys and secondary indexes.** Only the 16 primary keys arrive.
+- **Defaults and `AUTO_INCREMENT`.** The id columns are plain integers with
+  no sequence behind them, so inserting without an id fails.
+- **Views, triggers, stored procedures and functions.** Sakila has all four,
+  and they stay on MySQL.
 
-## Choosing the Right Service
+For a real migration you'd create the target schema yourself, with
+`TargetTablePrepMode = DO_NOTHING` so DMS keeps your definitions, or with
+the AWS Schema Conversion Tool. Full load moves the data, and the schema
+needs its own step.
 
-- **Choose RDS if**: You need a cost-effective, fully compatible PostgreSQL solution for standard workloads.
-- **Choose Aurora if**: Your application demands high performance, scalability, or advanced features like global replication.
+## Security groups
 
+```
+internet ─80───────▶ phpmyadmin-rds, pgweb-deployment
+internet ─3306─────▶ MySQL source        (rds-sg)
+internet ─5432─────▶ PostgreSQL target   (rds-sg)
+dms-sg   ─outbound─▶ 3306 and 5432 inside rds-vpc
+```
+
+`http-sg` and `rds-sg` allow `0.0.0.0/0`, and both databases are publicly
+accessible, so a local client can connect too. The replication instance has
+no public IP and no inbound rules: it only opens connections to the two
+databases.
 
 ## Prerequisites
 
 * [An AWS Account](https://aws.amazon.com/console/)
-* [Install AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) 
-* [Install Latest Terraform](https://developer.hashicorp.com/terraform/install)
-* Optionally - [pgAdmin4 client](https://www.pgadmin.org/download/)
+* [Install AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html)
+* [Install Terraform](https://developer.hashicorp.com/terraform/install)
+* [Install jq](https://jqlang.github.io/jq/download/)
 
-If this is your first time watching our content, we recommend starting with this video: [AWS + Terraform: Easy Setup](https://youtu.be/BCMQo0CB9wk). It provides a step-by-step guide to properly configure Terraform, Packer, and the AWS CLI.
+If this is your first time watching our content, we recommend starting with
+this video: [AWS + Terraform: Easy Setup](https://youtu.be/BCMQo0CB9wk).
 
-## Download this Repository
+The account must not already have `dms-vpc-role` or
+`dms-cloudwatch-logs-role` (for example from using DMS in the console). If it
+does, delete them or import them into `02-dms/` before applying.
 
-```bash
-git clone https://github.com/mamonaco1973/aws-postgres.git
-cd aws-postgres
-```
-
-## Build the Code
-
-Run [check_env](check_env.sh) then run [apply](apply.sh).
+## Deploy
 
 ```bash
-~/aws-postgres$ ./apply.sh
-NOTE: Validating that required commands are found in your PATH.
-NOTE: aws is found in the current PATH.
-NOTE: psql is found in the current PATH.
-NOTE: terraform is found in the current PATH.
-NOTE: jq is found in the current PATH.
-NOTE: All required commands are available.
-NOTE: Checking AWS cli connection.
-NOTE: Successfully logged into AWS.
-NOTE: Building Database Instances.
-Initializing the backend...
-Initializing provider plugins...
-- Reusing previous version of hashicorp/aws from the dependency lock file
-- Reusing previous version of hashicorp/random from the dependency lock file
-- Using previously-installed hashicorp/aws v6.0.0
-- Using previously-installed hashicorp/random v3.7.2
-Terraform has been successfully initialized!
-```
-## Build Results
-
-After applying the Terraform configuration, the following AWS resources are
-provisioned.
-
-### VPC & Networking
-- Custom VPC: `rds-vpc`
-- Two public subnets for highly available deployments:
-  - `rds-subnet-1` (AZ A)
-  - `rds-subnet-2` (AZ B)
-- Internet Gateway: `rds-igw`
-- Public route table with a default internet route
-
-### Security Groups
-- **Database Security Group**: `rds_sg`
-  - Allows inbound PostgreSQL traffic on port **5432**
-- **Web Security Group**: `pgweb_sg`
-  - Allows inbound HTTP traffic on port **80** for pgweb access
-
-### Secrets & Credentials
-- AWS Secrets Manager secrets:
-  - `aurora-credentials`
-  - `postgres-credentials`
-- Each secret contains:
-  - Database endpoint
-  - Admin username
-  - Randomly generated password
-- Credentials are generated at deploy time using `random_password` and stored
-  securely via `aws_secretsmanager_secret_version`
-
-### Amazon RDS for PostgreSQL
-- Primary RDS PostgreSQL instance
-- Read replica for failover and read scalability
-- RDS subnet group spanning both public subnets
-- Publicly accessible endpoint for demonstration and testing
-
-### Amazon Aurora PostgreSQL
-- Aurora PostgreSQL–compatible cluster
-- Aurora Serverless v2 configuration
-- One writer instance and one reader instance
-- Aurora subnet group spanning both public subnets
-
-### pgweb Deployment (Web UI)
-- EC2 instance: `pgweb-deployment`
-  - Ubuntu 24.04
-  - Deployed into the same VPC
-- pgweb installed and managed via `systemd`
-- Exposes a lightweight PostgreSQL web UI over **HTTP (port 80)**
-- Automatically connects to both:
-  - RDS PostgreSQL
-  - Aurora PostgreSQL
-- Sample **Pagila** dataset is loaded into each database during instance
-  initialization
-
-### Validation Output
-- A helper validation script resolves and prints:
-  - The public [pgweb](https://github.com/sosedoff/pgweb) URL
-  - The RDS PostgreSQL endpoint
-  - The Aurora PostgreSQL cluster endpoint
-
-## Test Clients
-
-A lightweight test EC2 instance is deployed with [pgweb](https://github.com/sosedoff/pgweb), a minimal web-based client for interacting with PostgreSQL databases.
-
-![pgadmin](pgweb.png)
-
-*Optionally* you can use the pgAdmin4 client.
-
-![pgadmin](pgadmin.png)
-
-Query 1:
-```sql
--- Select the film title and full actor name for each film
-SELECT
-    f.title AS film_title,                                      -- Get the film's title from the 'film' table
-    a.first_name || ' ' || a.last_name AS actor_name            -- Concatenate actor's first and last name as 'actor_name'
-FROM
-    film f                                                      -- From the 'film' table aliased as 'f'
-JOIN film_actor fa ON f.film_id = fa.film_id                    -- Join with 'film_actor' to link films to their actors
-JOIN actor a ON fa.actor_id = a.actor_id                        -- Join with 'actor' table to get actor details
-ORDER BY f.title, actor_name                                    -- Order the results alphabetically by film title, then actor name
-LIMIT 20;                                                       -- Return only the first 20 results
+git clone https://github.com/mamonaco1973/aws-dms.git
+cd aws-dms
+./apply.sh       # phase 1, wait for Sakila, phase 2, run the task, validate
 ```
 
-Query 2:
+Everything deploys to `us-east-2`; the scripts set both `AWS_REGION` and
+`AWS_DEFAULT_REGION`. A full build takes about 30 minutes, most of it the two
+RDS instances and the replication instance. `apply.sh` ends with
+`validate.sh`, which exits non-zero unless all 16 tables loaded and
+validated:
 
-```sql
--- Select film titles and a comma-separated list of all actors in each film
-SELECT
-    f.title,                                                              -- Get the film's title from the 'film' table
-    STRING_AGG(a.first_name || ' ' || a.last_name, ', ') AS actor_names  -- Combine all actor full names into one comma-separated string
-FROM
-    film f                                                                -- From the 'film' table aliased as 'f'
-JOIN film_actor fa ON f.film_id = fa.film_id                              -- Join with 'film_actor' to link each film to its actors
-JOIN actor a ON fa.actor_id = a.actor_id                                  -- Join with 'actor' table to get actor names
-GROUP BY f.title                                                           -- Group results by film title so each row is one film
-ORDER BY f.title                                                           -- Sort the results alphabetically by film title
-LIMIT 20;                                                                  -- Return only the first 10 films
+```
+=========================================================================
+BUILD VALIDATION RESULTS
+=========================================================================
+
+SOURCE: MySQL (phpMyAdmin)
+NOTE: phpMyAdmin URL:    http://ec2-203-0-113-10.us-east-2.compute.amazonaws.com/phpmyadmin/
+NOTE: Host:              mysql-rds-instance.xxxxxxxxxxxx.us-east-2.rds.amazonaws.com
+NOTE: Database:          sakila
+NOTE: Username:          admin
+NOTE: Password:          <from mysql-credentials>
+
+TARGET: PostgreSQL (pgweb)
+NOTE: pgweb URL:         http://ec2-203-0-113-20.us-east-2.compute.amazonaws.com/
+NOTE: Host:              postgres-rds-instance.xxxxxxxxxxxx.us-east-2.rds.amazonaws.com
+NOTE: Port:              5432
+NOTE: Database:          postgres (schema sakila)
+NOTE: Username:          postgres
+NOTE: Password:          <from postgres-credentials>
+NOTE: SSL mode:          require
+
+NOTE: DMS task:          sakila-full-load: stopped Stop Reason FULL_LOAD_ONLY_FINISHED
+
+  TABLE                  ROWS  LOAD             VALIDATION
+  actor                   200  Table completed  Validated
+  address                 603  Table completed  Validated
+  category                 16  Table completed  Validated
+  city                    600  Table completed  Validated
+  country                 109  Table completed  Validated
+  customer                599  Table completed  Validated
+  film                   1000  Table completed  Validated
+  film_actor             5462  Table completed  Validated
+  film_category          1000  Table completed  Validated
+  film_text              1000  Table completed  Validated
+  inventory              4581  Table completed  Validated
+  language                  6  Table completed  Validated
+  payment               16044  Table completed  Validated
+  rental                16044  Table completed  Validated
+  staff                     2  Table completed  Validated
+  store                     2  Table completed  Validated
+
+NOTE: All 16 tables loaded and validated.
 ```
 
+The real output prints both passwords in place of the `<from ...>` text.
+
+## Try it
+
+1. Open the phpMyAdmin URL and sign in as `admin`. `sakila` is in the tree
+   on the left, with its tables, views, procedures and functions.
+2. Open the pgweb URL and fill in its sign-in form with the target fields
+   from the output, including **SSL mode `require`**. The tables are under
+   the `sakila` schema.
+3. Run the same query on both sides. It works on both because it uses only
+   joins:
+
+   ```sql
+   SELECT f.title, a.first_name, a.last_name
+   FROM sakila.film f
+   JOIN sakila.film_actor fa ON f.film_id = fa.film_id
+   JOIN sakila.actor a ON fa.actor_id = a.actor_id
+   ORDER BY f.title, a.last_name
+   LIMIT 20;
+   ```
+
+4. Compare a converted table. In phpMyAdmin, open `film` → **Structure** and
+   look at `rating` (ENUM) and `special_features` (SET). In pgweb, open
+   `sakila.film` → **Structure**: both are now `character varying`.
+5. Re-run the migration. Change a row in phpMyAdmin, then:
+
+   ```bash
+   TASK=$(aws dms describe-replication-tasks --region us-east-2 \
+     --filters Name=replication-task-id,Values=sakila-full-load \
+     --query 'ReplicationTasks[0].ReplicationTaskArn' --output text)
+   aws dms start-replication-task --region us-east-2 \
+     --replication-task-arn "$TASK" --start-replication-task-type reload-target
+   ```
+
+   When it stops, the change is on PostgreSQL. `./apply.sh` does the same and
+   prints the validation table again.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `apply.sh` reports the Sakila load failed | `aws ssm start-session --target <phpmyadmin instance id>`, then `sudo cat /root/userdata.log` and `sudo tail /var/log/cloud-init-output.log`. |
+| `phpmyadmin-rds instance not found`, or other AWS CLI calls hit the wrong region | Something set `AWS_REGION` to another region after the scripts ran. The scripts export both region variables, so check any wrapper you run them from. |
+| Subnet group create fails with `dms-vpc-role is not configured properly` | IAM hadn't propagated yet. Run `./apply.sh` again. |
+| Endpoint test fails | The message names the cause. For the target, PostgreSQL 18 on RDS forces SSL, so the endpoint must keep `ssl_mode = require`. |
+| A table shows `Mismatched records` | The source changed during the load. Run `./apply.sh` again to reload. |
+| pgweb sign-in fails | Set SSL mode to `require`. The password is the one from `postgres-credentials`. |
+
+## Teardown
+
+```bash
+./destroy.sh     # stops the task if running, destroys 02-dms, then 01-rds
+```
+
+There are no final snapshots, and both secrets are deleted immediately.
+`destroy.sh` also deletes the two DMS service roles and the task's
+CloudWatch log group, which DMS creates outside Terraform.
+
+## Notes
+
+- **Lab only.** Both databases and both admin UIs are open to the internet
+  over plain HTTP, the MySQL password is in the phpMyAdmin host's user
+  data, and the hosts' IAM role has `AmazonSSMFullAccess`. Use private
+  subnets and tight security groups for anything real.
+- **Single-AZ throughout.** The databases and the replication instance have
+  no standbys. A standby would add build time and cost without changing
+  what the migration shows.

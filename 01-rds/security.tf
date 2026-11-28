@@ -1,8 +1,8 @@
 # ===============================================================================
-# SECURITY GROUP FOR POSTGRESQL (PORT 5432)
+# SECURITY GROUP FOR THE DATABASES (PORTS 3306 AND 5432)
 # ===============================================================================
-# Defines network access rules for PostgreSQL traffic and unrestricted
-# outbound connectivity within the RDS VPC.
+# Shared by both RDS instances. MySQL listens on 3306 and PostgreSQL on 5432;
+# the DMS replication instance reaches each from inside the VPC.
 # ===============================================================================
 
 resource "aws_security_group" "rds_sg" {
@@ -11,7 +11,7 @@ resource "aws_security_group" "rds_sg" {
   name = "rds-sg"
 
   # Description of allowed traffic
-  description = "Allow PostgreSQL inbound access and all outbound traffic"
+  description = "Allow MySQL and PostgreSQL inbound access and all outbound traffic"
 
   # Associate the security group with the RDS VPC
   vpc_id = aws_vpc.rds-vpc.id

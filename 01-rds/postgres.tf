@@ -1,8 +1,8 @@
 # ===============================================================================
 # STANDALONE POSTGRESQL RDS INSTANCE
 # ===============================================================================
-# Provisions a standard PostgreSQL RDS instance. This is NOT Aurora and does
-# not use Aurora cluster semantics or Serverless capacity scaling.
+# Provisions the PostgreSQL RDS instance that DMS migrates Sakila into. It
+# starts empty: the DMS task creates the sakila schema and its tables.
 # ===============================================================================
 
 resource "aws_db_instance" "postgres_rds" {
@@ -13,10 +13,9 @@ resource "aws_db_instance" "postgres_rds" {
   # Standard PostgreSQL engine (not Aurora)
   engine = "postgres"
 
-  # PostgreSQL engine version supported by AWS - if blank default 
-  # version is used
-
-  # engine_version = "15.12"
+  # PostgreSQL 18; RDS picks the latest 18.x minor. DMS supports 17.x and
+  # 18.x as targets from engine 3.5.4.
+  engine_version = "18"
 
   # Instance class sized for low-cost dev and test workloads
   instance_class = "db.t4g.micro"
@@ -40,8 +39,8 @@ resource "aws_db_instance" "postgres_rds" {
   # Security groups controlling DB access
   vpc_security_group_ids = [aws_security_group.rds_sg.id]
 
-  # Enable Multi-AZ standby for failover
-  multi_az = true
+  # Single-AZ; a standby adds nothing to a migration demo
+  multi_az = false
 
   # Public access for dev only; avoid for production
   publicly_accessible = true
