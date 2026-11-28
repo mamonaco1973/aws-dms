@@ -37,6 +37,7 @@ data "aws_ami" "ubuntu_ami" {
 #
 # Architecture:
 #   - Connects to the PostgreSQL RDS instance, the DMS migration target.
+#   - Creates the sakila database there at boot, so it waits for RDS.
 #   - Intended for administrative and demo use only.
 #   - Access may be restricted via security groups or SSM.
 # ==============================================================================
@@ -73,10 +74,15 @@ resource "aws_instance" "pgweb-instance" {
   # ----------------------------------------------------------------------------
   # USER DATA
   # ----------------------------------------------------------------------------
-  # Cloud-init script that installs pgweb as a systemd service. pgweb starts
+  # Cloud-init script that installs pgweb as a systemd service and creates
+  # the empty sakila database that DMS loads into. pgweb starts
   # unconnected; you sign in to the PostgreSQL target from its login form.
   # ----------------------------------------------------------------------------
-  user_data = file("${path.module}/scripts/install_pgweb.sh")
+  user_data = templatefile("${path.module}/scripts/install_pgweb.sh", {
+    DB_ENDPOINT = aws_db_instance.postgres_rds.address
+    DB_USER     = "postgres"
+    DB_PASSWORD = random_password.postgres_password.result
+  })
 
   # ----------------------------------------------------------------------------
   # TAGS

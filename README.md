@@ -14,17 +14,17 @@ target, so you can compare the two sides in a browser.
 | **MySQL source** | `rds-subnet-1`/`-2` | `mysql-rds-instance`, MySQL 8.4, `db.t4g.micro`; holds `sakila` |
 | **PostgreSQL target** | `rds-subnet-1`/`-2` | `postgres-rds-instance`, PostgreSQL 18, `db.t4g.micro`; starts empty |
 | **Replication instance** | `rds-subnet-1`/`-2`, no public IP | `dms-replication-instance`, `dms.t3.medium`, engine 3.6.1 |
-| **Endpoints** | DMS | `mysql-source` (database `sakila`) and `postgres-target` (database `postgres`, SSL required) |
+| **Endpoints** | DMS | `mysql-source` (database `sakila`) and `postgres-target` (database `sakila`, SSL required) |
 | **Task** | DMS | `sakila-full-load`: full load, drop-and-create, row-level validation |
 | **phpmyadmin-rds** | `rds-subnet-1` | Ubuntu 26.04, `t3.medium`; phpMyAdmin for the source, and loads Sakila at boot |
-| **pgweb-deployment** | `rds-subnet-1` | Ubuntu 26.04, `t3.medium`; pgweb 0.17.0 for the target |
+| **pgweb-deployment** | `rds-subnet-1` | Ubuntu 26.04, `t3.medium`; pgweb 0.17.0 for the target, and creates the empty `sakila` database at boot |
 | **Secrets Manager** | regional | `mysql-credentials` and `postgres-credentials`: user, password, endpoint |
 
 ## Architecture
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="architecture-dark.svg">
-  <img alt="apply.sh polls the phpMyAdmin host over SSM until it has loaded the Sakila sample database into the MySQL 8.4 RDS source, then starts the DMS task and polls it. The DMS replication instance reads every Sakila table from MySQL and creates and fills matching tables in the sakila schema on the PostgreSQL 18 RDS target, using credentials from Secrets Manager and writing its log to CloudWatch Logs. A browser reaches phpMyAdmin for the source and pgweb for the target over HTTP." src="architecture-light.svg">
+  <img alt="apply.sh polls the phpMyAdmin host over SSM until it has loaded the Sakila sample database into the MySQL 8.4 RDS source, then starts the DMS task and polls it. The DMS replication instance reads every Sakila table from MySQL and creates and fills matching tables in the sakila database on the PostgreSQL 18 RDS target, which the pgweb host created empty at boot, using credentials from Secrets Manager and writing its log to CloudWatch Logs. A browser reaches phpMyAdmin for the source and pgweb for the target over HTTP." src="architecture-light.svg">
 </picture>
 
 Regenerate with `python3 make_diagram.py`.
@@ -47,20 +47,25 @@ Regenerate with `python3 make_diagram.py`.
    then writes `/root/sakila.status` (`done` or `failed`). This happens after
    Terraform returns, so `apply.sh` reads that file over SSM Run Command and
    waits for `done`. Starting DMS earlier would copy a half-loaded database.
-3. **Phase 2.** Terraform builds `02-dms/`. It first creates `dms-vpc-role`
+3. **Create the target database.** The pgweb host's user data installs
+   pgweb and `psql`, then creates an empty `sakila` database on PostgreSQL,
+   separate from the default `postgres` database. DMS creates schemas and
+   tables but not databases, so this has to happen first. The host writes
+   `/root/sakila-db.status`, and `apply.sh` waits for `done` the same way.
+4. **Phase 2.** Terraform builds `02-dms/`. It first creates `dms-vpc-role`
    and `dms-cloudwatch-logs-role`, waits 30 seconds for IAM to propagate,
    then creates the subnet group, the replication instance (about 10
    minutes), the endpoints and the task. The task is created stopped.
-4. **Test the endpoints.** `aws dms test-connection` from the replication
+5. **Test the endpoints.** `aws dms test-connection` from the replication
    instance to each database. A network, password or SSL problem shows up
    here, by name, before any data moves.
-5. **Run the task.** `start-replication` on a new task. On a re-run the task
+6. **Run the task.** `start-replication` on a new task. On a re-run the task
    has already finished, so it gets `reload-target` instead, which reloads
    every table from scratch.
-6. **Wait.** The load itself takes about a minute. Validation then compares
+7. **Wait.** The load itself takes about a minute. Validation then compares
    every row on both sides, and the task stops by itself with
    `FULL_LOAD_ONLY_FINISHED`.
-7. **Validate.** `validate.sh` prints the results below.
+8. **Validate.** `validate.sh` prints the results below.
 
 ### The task
 
@@ -68,6 +73,7 @@ Regenerate with `python3 make_diagram.py`.
 |---|---|---|
 | Migration type | `full-load` | One copy, then stop. No ongoing replication, so MySQL needs no binlog settings. |
 | Table mapping | include `sakila.%` | Every table. Views, triggers, procedures and functions aren't tables, so they don't move. |
+| Schema rename | `sakila` → `public` | DMS names the target schema after the source database. The rename puts the tables in the `sakila` database's `public` schema, so they read `film`, not `sakila.sakila.film`. |
 | `TargetTablePrepMode` | `DROP_AND_CREATE` | DMS builds each target table from the source definition, so PostgreSQL needs no schema up front, and a re-run starts clean. |
 | LOB mode | limited, 64 KB | Covers `staff.picture` (BLOB) and `address.location` (GEOMETRY). |
 | Validation | row level | After each table loads, DMS compares source and target row by row and records `Validated` or the mismatch count. |
@@ -139,7 +145,7 @@ does, delete them or import them into `02-dms/` before applying.
 ```bash
 git clone https://github.com/mamonaco1973/aws-dms.git
 cd aws-dms
-./apply.sh       # phase 1, wait for Sakila, phase 2, run the task, validate
+./apply.sh       # phase 1, wait for both databases, phase 2, run the task, validate
 ```
 
 Everything deploys to `us-east-2`; the scripts set both `AWS_REGION` and
@@ -164,7 +170,7 @@ TARGET: PostgreSQL (pgweb)
 NOTE: pgweb URL:         http://ec2-203-0-113-20.us-east-2.compute.amazonaws.com/
 NOTE: Host:              postgres-rds-instance.xxxxxxxxxxxx.us-east-2.rds.amazonaws.com
 NOTE: Port:              5432
-NOTE: Database:          postgres (schema sakila)
+NOTE: Database:          sakila
 NOTE: Username:          postgres
 NOTE: Password:          <from postgres-credentials>
 NOTE: SSL mode:          require
@@ -199,23 +205,24 @@ The real output prints both passwords in place of the `<from ...>` text.
 1. Open the phpMyAdmin URL and sign in as `admin`. `sakila` is in the tree
    on the left, with its tables, views, procedures and functions.
 2. Open the pgweb URL and fill in its sign-in form with the target fields
-   from the output, including **SSL mode `require`**. The tables are under
-   the `sakila` schema.
-3. Run the same query on both sides. It works on both because it uses only
+   from the output: database **`sakila`**, not `postgres`, and **SSL mode
+   `require`**. The tables are in the `public` schema.
+3. Run the same query on both sides: in phpMyAdmin with `sakila` selected,
+   and in pgweb's **Query** tab. It works on both because it uses only
    joins:
 
    ```sql
    SELECT f.title, a.first_name, a.last_name
-   FROM sakila.film f
-   JOIN sakila.film_actor fa ON f.film_id = fa.film_id
-   JOIN sakila.actor a ON fa.actor_id = a.actor_id
+   FROM film f
+   JOIN film_actor fa ON f.film_id = fa.film_id
+   JOIN actor a ON fa.actor_id = a.actor_id
    ORDER BY f.title, a.last_name
    LIMIT 20;
    ```
 
 4. Compare a converted table. In phpMyAdmin, open `film` → **Structure** and
    look at `rating` (ENUM) and `special_features` (SET). In pgweb, open
-   `sakila.film` → **Structure**: both are now `character varying`.
+   `film` → **Structure**: both are now `character varying`.
 5. Re-run the migration. Change a row in phpMyAdmin, then:
 
    ```bash
@@ -250,7 +257,7 @@ someone has to fix this by hand.
    1  47 MySakila Drive  POINT(-112.8185647 49.6999986)
    ```
 
-2. **See the target.** In pgweb, open `sakila.address`. `location` shows as
+2. **See the target.** In pgweb, open `address`. `location` shows as
    unreadable bytes, and the **Structure** tab shows the type is `bytea`.
    The value is MySQL's internal format: a 4-byte SRID, then standard
    WKB (well-known binary).
@@ -267,7 +274,7 @@ someone has to fix this by hand.
    ```sql
    CREATE EXTENSION IF NOT EXISTS postgis;
 
-   ALTER TABLE sakila.address
+   ALTER TABLE address
      ALTER COLUMN location TYPE geometry(Point, 0)
      USING ST_SetSRID(ST_GeomFromWKB(substring(location FROM 5)), 0);
    ```
@@ -282,7 +289,7 @@ someone has to fix this by hand.
 
    ```sql
    SELECT address_id, address, ST_AsText(location) AS location
-   FROM sakila.address ORDER BY address_id LIMIT 5;
+   FROM address ORDER BY address_id LIMIT 5;
    ```
 
 The fix doesn't survive a reload. `DROP_AND_CREATE` rebuilds the table on
@@ -300,7 +307,8 @@ DO_NOTHING`. See [What DMS changes on the way](#what-dms-changes-on-the-way).
 | Subnet group create fails with `dms-vpc-role is not configured properly` | IAM hadn't propagated yet. Run `./apply.sh` again. |
 | Endpoint test fails | The message names the cause. For the target, PostgreSQL 18 on RDS forces SSL, so the endpoint must keep `ssl_mode = require`. |
 | A table shows `Mismatched records` | The source changed during the load. Run `./apply.sh` again to reload. |
-| pgweb sign-in fails | Set SSL mode to `require`. The password is the one from `postgres-credentials`. |
+| pgweb sign-in fails | Set SSL mode to `require` and database to `sakila`. The password is the one from `postgres-credentials`. |
+| `apply.sh` reports the sakila database step failed, or the target endpoint test says database `sakila` does not exist | `aws ssm start-session --target <pgweb instance id>`, then `sudo cat /root/pgweb.log` and `sudo tail /var/log/cloud-init-output.log`. |
 
 ## Teardown
 

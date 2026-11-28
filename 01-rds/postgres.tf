@@ -1,8 +1,9 @@
 # ===============================================================================
 # STANDALONE POSTGRESQL RDS INSTANCE
 # ===============================================================================
-# Provisions the PostgreSQL RDS instance that DMS migrates Sakila into. It
-# starts empty: the DMS task creates the sakila schema and its tables.
+# Provisions the PostgreSQL RDS instance that DMS migrates Sakila into. RDS
+# creates only the default postgres database; the pgweb host creates an
+# empty sakila database at boot, and the DMS task creates its tables.
 # ===============================================================================
 
 resource "aws_db_instance" "postgres_rds" {

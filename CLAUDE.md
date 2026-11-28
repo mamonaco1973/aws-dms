@@ -28,7 +28,8 @@ Terraform state:
 aws-dms/
 ├── 01-rds/                    # Phase 1: RDS instances and admin UIs
 │   ├── scripts/
-│   │   ├── install_pgweb.sh   # pgweb 0.17.0 on port 80; target starts empty
+│   │   ├── install_pgweb.sh   # pgweb 0.17.0 on port 80; creates the empty
+│   │   │                      #   sakila DB; writes /root/sakila-db.status
 │   │   └── install-phpmyadmin.sh  # phpMyAdmin on port 80; loads Sakila into
 │   │                              #   MySQL; writes /root/sakila.status
 │   ├── main.tf                # AWS provider (us-east-2)
@@ -53,8 +54,9 @@ aws-dms/
 │   ├── dms.tf                 # Subnet group, replication instance, MySQL
 │   │                          #   source + Postgres target endpoints, task
 │   └── outputs.tf             # ARNs used by apply.sh
-├── apply.sh                   # 01-rds, wait for Sakila (SSM), 02-dms, test
-│                              #   endpoints, run task, validate.sh
+├── apply.sh                   # 01-rds, wait for both status files (SSM),
+│                              #   02-dms, test endpoints, run task,
+│                              #   validate.sh
 ├── check_env.sh               # Validates aws, terraform, jq and AWS auth
 ├── destroy.sh                 # Stops task if running; 02-dms then 01-rds
 ├── validate.sh                # URLs, sign-in fields, per-table DMS stats;
@@ -73,7 +75,7 @@ aws-dms/
 ### Deploy
 
 ```bash
-./apply.sh       # check_env, 01-rds, wait for Sakila, 02-dms, run task,
+./apply.sh       # check_env, 01-rds, wait for both DBs, 02-dms, run task,
                  #   validate.sh
 ```
 
@@ -106,8 +108,9 @@ Re-running `apply.sh` is safe: a task that already ran is restarted with
 **PostgreSQL RDS** (`postgres-rds-instance`) — DMS target:
 - Engine: PostgreSQL 18 (latest minor), `db.t4g.micro`, `gp3`, single-AZ;
   publicly accessible; forces SSL
-- Master user: `postgres`; database: `postgres`
-- Starts empty — DMS creates the `sakila` schema and loads all data
+- Master user: `postgres`; RDS creates only the default `postgres` database
+- The pgweb host creates an empty `sakila` database at boot (DMS can't
+  create databases); DMS creates its tables in `public` and loads all data
 - Credentials in Secrets Manager: `postgres-credentials`
   (`user`, `password`, `endpoint`)
 
@@ -122,8 +125,13 @@ Re-running `apply.sh` is safe: a task that already ran is restarted with
 
 **pgweb EC2** (`pgweb-deployment`) — target admin UI:
 - Ubuntu 26.04, `t3.medium`, `rds-subnet-1`, public IP
-- `install_pgweb.sh` (plain `file()`, not a template): pgweb 0.17.0 as a
-  systemd service on TCP/80; starts unconnected (sign in from its form)
+- `install_pgweb.sh` (Terraform `templatefile`, so bash expansions are
+  `$${...}`): pgweb 0.17.0 as a systemd service on TCP/80; starts
+  unconnected (sign in from its form). Then waits for PostgreSQL and runs
+  `CREATE DATABASE sakila` (skipped if it exists) over `sslmode=require`.
+  Writes `/root/sakila-db.status`: `done`, or `failed` via an ERR trap;
+  `apply.sh` reads it over SSM. Depends on the RDS instance, so it boots
+  after PostgreSQL is created.
 
 ### Phase 2 — DMS (`02-dms/`) — us-east-2
 
@@ -137,10 +145,11 @@ Re-running `apply.sh` is safe: a task that already ran is restarted with
 - **Source endpoint** `mysql-source` — MySQL, port 3306, database `sakila`,
   credentials from `mysql-credentials`, `ssl_mode = none`
 - **Target endpoint** `postgres-target` — PostgreSQL, port 5432, database
-  `postgres`, credentials from `postgres-credentials`, `ssl_mode = require`
+  `sakila`, credentials from `postgres-credentials`, `ssl_mode = require`
 - **Replication task** `sakila-full-load` — `full-load`, selection rule
-  `sakila.%`, `TargetTablePrepMode = DROP_AND_CREATE`, limited LOB mode
-  (64 KB), row-level validation, CloudWatch logging. Created stopped
+  `sakila.%`, transformation rule renaming schema `sakila` → `public` (else
+  tables land in `sakila.sakila.*`), `TargetTablePrepMode =
+  DROP_AND_CREATE`, limited LOB mode (64 KB), row-level validation, CloudWatch logging. Created stopped
   (`start_replication_task = false`); `apply.sh` starts it.
 
 ## Sakila Database
@@ -185,14 +194,16 @@ triggers, procedures and functions stay on MySQL.
 - **Phase order**: 02-dms finds 01-rds resources by name (`rds-vpc`,
   `rds-subnet-1/2`, both secrets). Apply 01-rds first, destroy it last.
 
-- **Wait for Sakila before starting DMS**: the load runs in the
-  phpMyAdmin host's user data after Terraform returns. Starting the task
-  earlier copies a partial database. `apply.sh` polls
-  `/root/sakila.status` over SSM.
+- **Wait for both databases before starting DMS**: the Sakila load
+  (phpMyAdmin host) and `CREATE DATABASE sakila` (pgweb host) run in user
+  data after Terraform returns. Starting the task earlier copies a partial
+  source or fails on a missing target database. `apply.sh` polls
+  `/root/sakila.status` and `/root/sakila-db.status` over SSM.
 
-- **DMS creates the target schema**: with `DROP_AND_CREATE`, DMS builds
-  each target table from the source definition in a `sakila` schema. Only
-  tables and primary keys move (see the type table above).
+- **DMS creates the target tables**: with `DROP_AND_CREATE`, DMS builds
+  each target table from the source definition in the `sakila` database's
+  `public` schema (via the rename rule). Only tables and primary keys
+  move (see the type table above).
 
 - **Account-wide DMS roles**: `dms-vpc-role` and `dms-cloudwatch-logs-role`
   are created and destroyed by this lab. If another stack in the account

@@ -79,9 +79,10 @@ resource "aws_dms_endpoint" "mysql_source" {
 # ===============================================================================
 # TARGET ENDPOINT: POSTGRESQL
 # ===============================================================================
-# The PostgreSQL RDS instance. DMS creates a "sakila" schema in the
-# postgres database, named after the source database. RDS for PostgreSQL
-# 15 and later forces SSL (rds.force_ssl = 1), so the endpoint requires it.
+# The sakila database on the PostgreSQL RDS instance, kept apart from the
+# default postgres database. DMS can't create databases, so the pgweb host
+# creates it empty at boot. RDS for PostgreSQL 15 and later forces SSL
+# (rds.force_ssl = 1), so the endpoint requires it.
 # ===============================================================================
 
 resource "aws_dms_endpoint" "postgres_target" {
@@ -91,7 +92,7 @@ resource "aws_dms_endpoint" "postgres_target" {
 
   server_name   = local.postgres.endpoint
   port          = 5432
-  database_name = "postgres"
+  database_name = "sakila"
   username      = local.postgres.user
   password      = local.postgres.password
 
@@ -133,18 +134,35 @@ resource "aws_dms_replication_task" "sakila_full_load" {
   # ------------------------------------------------------------------------------
   # Selects every table in the sakila database. Views, triggers, stored
   # procedures and functions are not tables, so DMS leaves them behind.
+  #
+  # DMS names the target schema after the source database, which would give
+  # sakila.sakila.<table>. The rename puts the tables in the target
+  # database's public schema instead, as in a native PostgreSQL database.
   # ------------------------------------------------------------------------------
   table_mappings = jsonencode({
-    rules = [{
-      "rule-type" = "selection"
-      "rule-id"   = "1"
-      "rule-name" = "include-sakila"
-      "object-locator" = {
-        "schema-name" = "sakila"
-        "table-name"  = "%"
+    rules = [
+      {
+        "rule-type" = "selection"
+        "rule-id"   = "1"
+        "rule-name" = "include-sakila"
+        "object-locator" = {
+          "schema-name" = "sakila"
+          "table-name"  = "%"
+        }
+        "rule-action" = "include"
+      },
+      {
+        "rule-type"   = "transformation"
+        "rule-id"     = "2"
+        "rule-name"   = "sakila-to-public"
+        "rule-target" = "schema"
+        "object-locator" = {
+          "schema-name" = "sakila"
+        }
+        "rule-action" = "rename"
+        "value"       = "public"
       }
-      "rule-action" = "include"
-    }]
+    ]
   })
 
   replication_task_settings = jsonencode({

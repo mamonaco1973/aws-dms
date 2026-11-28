@@ -8,9 +8,9 @@ silently dropped. The README pairs them with <picture>, which GitHub honours.
 A README diagram is studied, not narrated, so it is COMPLETE rather than
 minimal: the migration path (MySQL source, DMS replication instance,
 PostgreSQL target), both admin hosts, the secret store the endpoints read,
-the CloudWatch log the task writes, and apply.sh's two control paths (SSM
-polling for the Sakila load, then starting and polling the task) are all on
-it.
+the CloudWatch log the task writes, and apply.sh's control paths (SSM
+polling of both hosts' status files, then starting and polling the task)
+are all on it.
 
 Run:  python3 make_diagram.py
 """
@@ -28,7 +28,7 @@ MARGIN = 40
 COL = [MARGIN + i * (NW + GUTTER) for i in range(3)]
 ROW = [40 + i * 200 for i in range(3)]
 W = MARGIN * 2 + NW * 3 + GUTTER * 2
-H = ROW[2] + NH + 40
+H = ROW[2] + NH + 80
 TITLE_PX, SUB_PX, EDGE_PX = 26, 17, 16
 
 THEMES = {
@@ -120,13 +120,13 @@ NODES.update({
     "client":   (COL[1], ROW[0], "navy", "globe", "Browser",
                  "from the internet"),
     "pgweb":    (COL[2], ROW[0], "amber", "monitor", "pgweb-deployment",
-                 "Ubuntu 26.04, pgweb 0.17.0"),
+                 "pgweb 0.17.0, creates sakila DB at boot"),
     "mysql":    (COL[0], ROW[1], "purple", "database", "MySQL 8.4 (source)",
                  "mysql-rds-instance, sakila"),
     "dms":      (COL[1], ROW[1], "blue", "swap", "DMS replication instance",
                  "dms.t3.medium, task sakila-full-load"),
     "pg":       (COL[2], ROW[1], "purple", "database", "PostgreSQL 18 (target)",
-                 "postgres-rds-instance, schema sakila"),
+                 "postgres-rds-instance, database sakila"),
     "apply":    (COL[0], ROW[2], "navy", "terminal", "apply.sh",
                  "your workstation"),
     "secrets":  (COL[1], ROW[2], "store", "key", "Secrets Manager",
@@ -139,6 +139,8 @@ pma, cli, pgw = _r("pma"), _r("client"), _r("pgweb")
 my, dms, pg = _r("mysql"), _r("dms"), _r("pg")
 ap, sec, lg = _r("apply"), _r("secrets"), _r("logs")
 LEFT = MARGIN - 20            # apply.sh reaches phpMyAdmin down the margin
+RIGHT = W - MARGIN + 20       # ... and pgweb up the right-hand margin
+BOTTOM = ap[3] + 25           # under the bottom row, to reach that margin
 
 # id: (path, colour key, label, label_x, label_y, anchor[, "dashed"])
 EDGES = {
@@ -149,7 +151,7 @@ EDGES = {
     "e_load":   (f"M{pma[4]},{pma[3]} V{my[1] - 5}", "line",
                  "load Sakila :3306", pma[4] + 14, gutter_y(0) + 6, "start"),
     "e_pgweb":  (f"M{pgw[4]},{pgw[3]} V{pg[1] - 5}", "line",
-                 "SQL :5432", pgw[4] + 14, gutter_y(0) + 6, "start"),
+                 "CREATE DATABASE :5432", pgw[4] - 14, gutter_y(0) + 6, "end"),
     "e_read":   (f"M{my[2]},{my[5]} H{dms[0] - 5}", "purple",
                  "full load", gutter_x(0), my[5] - 12, "middle"),
     "e_write":  (f"M{dms[2]},{dms[5]} H{pg[0] - 5}", "purple",
@@ -166,13 +168,18 @@ EDGES = {
     "e_ssm":    (f"M{ap[0]},{ap[5]} H{LEFT} V{pma[5]} H{pma[0] - 5}",
                  "line", "SSM: sakila.status", LEFT + 14, ROW[1] - 40,
                  "start", "dashed"),
+    "e_ssm_pg": (f"M{ap[4]},{ap[3]} V{BOTTOM} H{RIGHT} V{pgw[5]} "
+                 f"H{pgw[2] + 5}", "line", "SSM: sakila-db.status",
+                 gutter_x(1), BOTTOM + 24, "middle", "dashed"),
 }
 
 ALT = ("apply.sh polls the phpMyAdmin host over SSM until it has loaded the "
-       "Sakila sample database into the MySQL 8.4 RDS source, then starts "
+       "Sakila sample database into the MySQL 8.4 RDS source, and the pgweb "
+       "host until it has created an empty sakila database on the "
+       "PostgreSQL 18 RDS target, then starts "
        "the DMS task and polls it. The DMS replication instance reads every "
        "Sakila table from MySQL and creates and fills matching tables in the "
-       "sakila schema on the PostgreSQL 18 RDS target, using credentials from "
+       "sakila database on PostgreSQL, using credentials from "
        "Secrets Manager and writing its log to CloudWatch Logs. A browser "
        "reaches phpMyAdmin for the source and pgweb for the target over "
        "HTTP.")
